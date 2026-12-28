@@ -1,9 +1,11 @@
 import os
+from datetime import date
 import pandas as pd
 from string import capwords
 from predictor import get_teams_from_season, predictor, output_previous_prediction
 from cli import clear, selection, log, log_invalid_selection
 from data_scraper.api_data_scraper import Scraper
+from data_scraper.open_data import season_of, update_season
 import data_scraper.json_data_processor as json_data_processor
 
 os.makedirs(f"./data/csv_datasets/epl", exist_ok=True)
@@ -88,11 +90,16 @@ def interface():
         elif module == "4":
             output_previous_prediction()
             pause()
+        elif module == "5":
+            clear()
+            update_season(season_of(date.today()))
+            log("Current season has been updated from the open data")
+            pause()
         else:
             log_invalid_selection()
 
 def prediction_interface():
-    teams = get_teams_from_season(season=2022)
+    teams = get_teams_from_season()
     while True:
         clear()
 

@@ -27,6 +27,7 @@ def selection():
     print(Fore.GREEN + Style.BRIGHT + "[2] Scrape Current Season Dataset" + Style.RESET_ALL)
     print(Fore.GREEN + Style.BRIGHT + "[3] Make a Prediction" + Style.RESET_ALL)
     print(Fore.GREEN + Style.BRIGHT + "[4] View Previous Prediction" + Style.RESET_ALL)
+    print(Fore.GREEN + Style.BRIGHT + "[5] Update Open Data (used for predictions)" + Style.RESET_ALL)
     print("")
 
     module = input("INPUT\n")
