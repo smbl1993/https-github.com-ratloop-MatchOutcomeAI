@@ -14,6 +14,25 @@ Your own API key from [API Football](https://www.api-football.com/) must be impo
 
 ```py main.py```
 
+## Predictions from pre-match data
+
+Predictions use only what is known before kick-off: Elo ratings, and each team's points, goals and shots over its last 5 and 15 matches. A blend of gradient boosting and logistic regression gives the result probabilities; Poisson regression gives the likely score.
+
+The data is `data/open_datasets/epl` (2010/11 onwards), from [football-datasets](https://github.com/datasets/football-datasets) (PDDL licence, no API key). Menu option 5 updates the current season. Results the source does not have yet can be added to `recent_results.csv`. Menu options 1 and 2 still download API-Football data, but predictions no longer use it.
+
+Predict a whole round: ```py predict_round.py data/fixtures/2026_round_18.csv```
+
+Run the tests: ```py -m unittest discover -s tests```
+
+Tested on seasons the model was not trained on:
+
+| Seasons | Matches | Accuracy | Always home win | Log loss | Log loss of average rates |
+|---|---|---|---|---|---|
+| 2021/22 to 2024/25 | 1520 | 55.2% | 44.5% | 0.965 | 1.064 |
+| 2025/26 to 27 December 2026 | 550 | 47.8% | 42.5% | 1.030 | 1.085 |
+
+The sections below describe the original model. Its reported accuracy used statistics from the match being predicted, which are not known before kick-off.
+
 # Introduction
 
 ## Problem Statement

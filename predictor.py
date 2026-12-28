@@ -1,183 +1,206 @@
-import pandas as pd
+import math
+from collections import defaultdict, deque
+
 import numpy as np
 import ujson as json
 from sklearn.ensemble import GradientBoostingClassifier
-from sklearn.model_selection import train_test_split, cross_val_score
-from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score
-from sklearn.preprocessing import LabelEncoder
+from sklearn.linear_model import LogisticRegression, PoissonRegressor
+from sklearn.metrics import accuracy_score, log_loss
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+import pandas as pd
 
-def warn(*args, **kwargs):
-    pass
-import warnings
-warnings.warn = warn
+from data_scraper.open_data import load_matches
 
-scaling_factor = 2
+ELO_START = 1500
+ELO_PROMOTED = 1400      # clubs with no recent top-flight rating
+ELO_K = 20
+ELO_HOME = 60
+ELO_SEASON_CARRY = 0.8   # ratings shrink towards the mean between seasons
+WINDOWS = (5, 15)
+STATS = ("points", "goals_for", "goals_against", "sot_for", "sot_against", "shots_for", "shots_against")
 
-def get_teams_from_season(season):
-    data = pd.read_csv("./data/csv_datasets/epl/all_seasons.csv")
-    season_data = data[data['season'] == season]
-    home_teams = season_data['home_team'].unique()
-    away_teams = season_data['away_team'].unique()
-    unique_teams = np.union1d(home_teams, away_teams)
+FEATURES = ["elo_diff"] + [
+    f"{side}_{stat}_{window}" for side in ("home", "away") for window in WINDOWS for stat in STATS
+]
+CLASSES = [-1, 0, 1]     # away win, draw, home win
 
-    return unique_teams
 
-def load_and_preprocess_data():
+class TeamState:
+    """What is known about every team before the next match is played."""
 
-    data = pd.read_csv("./data/csv_datasets/epl/all_seasons.csv")
+    def __init__(self):
+        self.elo = {}
+        self.history = defaultdict(lambda: deque(maxlen=max(WINDOWS)))
+        self.season = None
 
-    le_home = LabelEncoder()
-    le_away = LabelEncoder()
-    data['home_team'] = le_home.fit_transform(data['home_team'])
-    data['away_team'] = le_away.fit_transform(data['away_team'])
-    data['game_week'] = data['game_week'].str.extract('(\d+)').astype(int)
+    def start_season(self, season):
+        if self.season is not None and season != self.season:
+            self.elo = {t: ELO_START + ELO_SEASON_CARRY * (e - ELO_START) for t, e in self.elo.items()}
+        self.season = season
 
-    data['result'] = np.sign(data['home_goals'] - data['away_goals'])
+    def rating(self, team):
+        return self.elo.get(team, ELO_PROMOTED)
 
-    data['home_recent_wins'] = data['home_team'].apply(lambda x: get_recent_form(data, x)[0]) * scaling_factor
-    data['home_recent_draws'] = data['home_team'].apply(lambda x: get_recent_form(data, x)[1]) * scaling_factor
-    data['home_recent_losses'] = data['home_team'].apply(lambda x: get_recent_form(data, x)[2]) * scaling_factor
-    data['away_recent_wins'] = data['away_team'].apply(lambda x: get_recent_form(data, x)[0]) * scaling_factor
-    data['away_recent_draws'] = data['away_team'].apply(lambda x: get_recent_form(data, x)[1]) * scaling_factor
-    data['away_recent_losses'] = data['away_team'].apply(lambda x: get_recent_form(data, x)[2]) * scaling_factor
+    def features(self, home, away):
+        row = {"elo_diff": self.rating(home) + ELO_HOME - self.rating(away)}
+        for side, team in (("home", home), ("away", away)):
+            for window in WINDOWS:
+                matches = list(self.history[team])[-window:]
+                for i, stat in enumerate(STATS):
+                    values = [m[i] for m in matches if not math.isnan(m[i])]
+                    row[f"{side}_{stat}_{window}"] = sum(values) / len(values) if values else np.nan
+        return row
 
-    features = [
-        'game_week',
-        'home_team',
-        'away_team',
-        'home_shots_on_target',
-        'home_shots',
-        'home_fouls',
-        'home_corners',
-        'home_offsides',
-        'home_possession',
-        'home_yellow_cards',
-        'home_red_cards',
-        'home_goalkeeper_saves',
-        'home_attempted_passes',
-        'home_successful_passes',
-        'away_shots_on_target',
-        'away_shots',
-        'away_fouls',
-        'away_corners',
-        'away_offsides',
-        'away_possession',
-        'away_yellow_cards',
-        'away_red_cards',
-        'away_goalkeeper_saves',
-        'away_attempted_passes',
-        'away_successful_passes',
-        'home_recent_wins',
-        'home_recent_draws',
-        'home_recent_losses',
-        'away_recent_wins',
-        'away_recent_draws',
-        'away_recent_losses'
-    ]
+    def update(self, m):
+        goals = m.FTHG - m.FTAG
+        expected = 1 / (1 + 10 ** (-(self.rating(m.HomeTeam) + ELO_HOME - self.rating(m.AwayTeam)) / 400))
+        change = ELO_K * math.log(abs(goals) + math.e - 1) * ((np.sign(goals) + 1) / 2 - expected)
+        self.elo[m.HomeTeam], self.elo[m.AwayTeam] = (
+            self.rating(m.HomeTeam) + change, self.rating(m.AwayTeam) - change)
+        points = {1: (3, 0), 0: (1, 1), -1: (0, 3)}[int(np.sign(goals))]
+        self.history[m.HomeTeam].append((points[0], m.FTHG, m.FTAG, m.HST, m.AST, m.HS, m.AS))
+        self.history[m.AwayTeam].append((points[1], m.FTAG, m.FTHG, m.AST, m.HST, m.AS, m.HS))
 
-    ml_features = data[features]
-    ml_target = data['result']
 
-    return data, le_home, le_away, ml_features, ml_target
+def build_features(matches):
+    """One row per match, using only matches from earlier dates. Returns the rows and the final state."""
+    state = TeamState()
+    rows = []
+    for _, day in matches.groupby("Date", sort=True):
+        state.start_season(day["season"].iloc[0])
+        played = list(day.itertuples(index=False))
+        rows += [state.features(m.HomeTeam, m.AwayTeam) for m in played]
+        for m in played:
+            state.update(m)
+    return pd.DataFrame(rows, columns=FEATURES, index=matches.index), state
 
-def get_recent_form(data, team, n_matches=5):
-    team_data = data[(data['home_team'] == team) | (data['away_team'] == team)].tail(n_matches)
-    wins = 0
-    draws = 0
-    losses = 0
-    for _, row in team_data.iterrows():
-        if row['result'] == 1 and row['home_team'] == team:
-            wins += 1
-        elif row['result'] == -1 and row['away_team'] == team:
-            wins += 1
-        elif row['result'] == 0:
-            draws += 1
-        else:
-            losses += 1
 
-    return wins / n_matches, draws / n_matches, losses / n_matches
+class MatchModel:
+    """Result probabilities (gradient boosting blended with logistic regression) and expected goals."""
 
-def train_model(ml_features_train, ml_target_train):
-    clf = GradientBoostingClassifier()
-    clf.fit(ml_features_train, ml_target_train)
+    def __init__(self):
+        self.boosting = GradientBoostingClassifier(
+            n_estimators=120, learning_rate=0.03, max_depth=2, min_samples_leaf=40, subsample=0.7, random_state=42)
+        self.logistic = make_pipeline(StandardScaler(), LogisticRegression(C=0.01, max_iter=1000))
+        self.home_goals = make_pipeline(StandardScaler(), PoissonRegressor(alpha=1.0))
+        self.away_goals = make_pipeline(StandardScaler(), PoissonRegressor(alpha=1.0))
 
-    return clf
+    def fit(self, X, matches):
+        self.fill = X.mean()
+        X = X.fillna(self.fill)
+        result = np.sign(matches["FTHG"] - matches["FTAG"]).astype(int)
+        self.boosting.fit(X, result)
+        self.logistic.fit(X, result)
+        self.home_goals.fit(X, matches["FTHG"])
+        self.away_goals.fit(X, matches["FTAG"])
+        return self
 
-def evaluate_model(clf, ml_features, ml_target, ml_features_test, ml_target_test):
-    y_pred = clf.predict(ml_features_test)
+    def predict_proba(self, X):
+        X = X.fillna(self.fill)
+        return (self.boosting.predict_proba(X) + self.logistic.predict_proba(X)) / 2
 
-    cv_scores = cross_val_score(clf, ml_features, ml_target, cv=5)
+    def expected_goals(self, X):
+        X = X.fillna(self.fill)
+        return self.home_goals.predict(X), self.away_goals.predict(X)
 
-    accuracy = accuracy_score(ml_target_test, y_pred)
-    precision = precision_score(ml_target_test, y_pred, average='weighted')
-    recall = recall_score(ml_target_test, y_pred, average='weighted')
-    f1 = f1_score(ml_target_test, y_pred, average='weighted')
 
-    print("MODEL PERFORMANCE & METRICS")
-    print(f"Cross-validation scores: {cv_scores}")
-    print(f"Mean cross-validation score: {cv_scores.mean():.4f}")
-    print(f"Accuracy: {accuracy * 100:.2f}%")
-    print(f"Precision: {precision * 100:.2f}%")
-    print(f"Recall: {recall * 100:.2f}%")
-    print(f"F1-score: {f1 * 100:.2f}%")
+def likely_score(home_xg, away_xg, outcome, max_goals=6):
+    """Most likely exact score that agrees with the predicted outcome."""
+    def poisson(k, mean):
+        return math.exp(-mean) * mean ** k / math.factorial(k)
+    scores = [(poisson(h, home_xg) * poisson(a, away_xg), h, a)
+              for h in range(max_goals + 1) for a in range(max_goals + 1) if np.sign(h - a) == outcome]
+    return max(scores)[1:]
 
-    combined = pd.DataFrame(dict(actual=ml_target_test, predicted=y_pred))
-    confusion_matrix = pd.crosstab(index=combined["actual"], columns=combined["predicted"])
-    
-    print(confusion_matrix)
 
-def predict_outcome(data, clf, le_home, le_away, home_team, away_team):
-    home_recent_wins, home_recent_draws, home_recent_losses = get_recent_form(data, le_home.transform([home_team])[0])
-    away_recent_wins, away_recent_draws, away_recent_losses = get_recent_form(data, le_away.transform([away_team])[0])
-    
-    input_data = np.array([
-        [1, le_home.transform([home_team])[0], le_away.transform([away_team])[0]] + [0] * 22 +
-        [home_recent_wins * scaling_factor, home_recent_draws * scaling_factor, home_recent_losses * scaling_factor,
-        away_recent_wins * scaling_factor, away_recent_draws * scaling_factor, away_recent_losses * scaling_factor]
-    ])
-    prediction = clf.predict(input_data)[0]
-    probabilities = clf.predict_proba(input_data)[0]
+def training_rows(matches):
+    # The first season only warms up the ratings and rolling averages.
+    return matches["season"] > matches["season"].min()
 
-    return prediction, probabilities
+
+def evaluate(matches, test_seasons):
+    """Train on the seasons before each test season and score that season."""
+    X, _ = build_features(matches)
+    usable = training_rows(matches)
+    truth, probs, base = [], [], []
+    for season in test_seasons:
+        train = usable & (matches["season"] < season)
+        test = matches["season"] == season
+        model = MatchModel().fit(X[train], matches[train])
+        probs.append(model.predict_proba(X[test]))
+        truth.append(np.sign(matches[test]["FTHG"] - matches[test]["FTAG"]).astype(int))
+        past = np.sign(matches[train]["FTHG"] - matches[train]["FTAG"])
+        base.append(np.tile([(past == c).mean() for c in CLASSES], (int(test.sum()), 1)))
+    truth, probs, base = np.concatenate(truth), np.vstack(probs), np.vstack(base)
+    return {
+        "matches": len(truth),
+        "accuracy": accuracy_score(truth, np.array(CLASSES)[probs.argmax(axis=1)]),
+        "always_home": float((truth == 1).mean()),
+        "log_loss": log_loss(truth, probs, labels=CLASSES),
+        "base_log_loss": log_loss(truth, base, labels=CLASSES),
+    }
+
+
+def predict_matches(fixtures, matches=None):
+    """Predict a list of (home, away) pairs from everything played so far."""
+    matches = load_matches() if matches is None else matches
+    X, state = build_features(matches)
+    known = set(get_teams_from_season(matches["season"].max(), matches))
+    unknown = {team for pair in fixtures for team in pair} - known
+    if unknown:
+        raise ValueError(f"Unknown teams: {sorted(unknown)}")
+
+    usable = training_rows(matches)
+    model = MatchModel().fit(X[usable], matches[usable])
+    X_new = pd.DataFrame([state.features(home, away) for home, away in fixtures], columns=FEATURES)
+    probs = model.predict_proba(X_new)
+    home_xg, away_xg = model.expected_goals(X_new)
+
+    predictions = []
+    for (home, away), p, hx, ax in zip(fixtures, probs, home_xg, away_xg):
+        outcome = CLASSES[int(p.argmax())]
+        predictions.append({
+            "home_team": home,
+            "away_team": away,
+            "prediction": outcome,
+            "probabilities": {"home_win": float(p[2]), "away_win": float(p[0]), "draw": float(p[1])},
+            "expected_goals": [float(hx), float(ax)],
+            "score": list(likely_score(hx, ax, outcome)),
+        })
+    return predictions
+
+
+def get_teams_from_season(season=None, matches=None):
+    matches = load_matches() if matches is None else matches
+    season = matches["season"].max() if season is None else season
+    season_data = matches[matches["season"] == season]
+    return np.union1d(season_data["HomeTeam"].unique(), season_data["AwayTeam"].unique())
+
+
+def print_prediction(data):
+    print(f"{data['home_team']} (Home) Win - {data['probabilities']['home_win'] * 100:.2f}%")
+    print(f"{data['away_team']} (Away) Win - {data['probabilities']['away_win'] * 100:.2f}%")
+    print(f"Draw - {data['probabilities']['draw'] * 100:.2f}%")
+    if "score" in data:
+        print(f"Likely score - {data['score'][0]}-{data['score'][1]}")
+    print("")
+
 
 def predictor(home_team, away_team):
-    data, le_home, le_away, ml_features, ml_target = load_and_preprocess_data()
-    ml_features_train, ml_features_test, ml_target_train, ml_target_test = train_test_split(ml_features, ml_target, test_size=0.2, random_state=42)
-    clf = train_model(ml_features_train, ml_target_train)
-    evaluate_model(clf, ml_features, ml_target, ml_features_test, ml_target_test)
-
-    prediction, probabilities = predict_outcome(data, clf, le_home, le_away, home_team, away_team)
-
-    print(f"\n{home_team} (Home) Win - {probabilities[2] * 100:.2f}%")
-    print(f"{away_team} (Away) Win - {probabilities[0] * 100:.2f}%")
-    print(f"Draw - {probabilities[1] * 100:.2f}%\n")
-
-    save_prediction(home_team, away_team, prediction, probabilities)
-
-def save_prediction(home_team, away_team, prediction, probabilities):
-    data = {
-        "home_team": home_team,
-        "away_team": away_team,
-        "prediction": int(prediction),
-        "probabilities": {
-            "home_win": probabilities[2],
-            "away_win": probabilities[0],
-            "draw": probabilities[1]
-        }
-    }
-    
+    prediction = predict_matches([(home_team, away_team)])[0]
+    print("")
+    print_prediction(prediction)
     with open("previous_prediction.json", "w+") as file:
-        json.dump(data, file)
+        json.dump(prediction, file)
+
 
 def output_previous_prediction():
     try:
         with open("previous_prediction.json", "r") as file:
             data = json.load(file)
-        
-        print(f"\nPrevious Prediction:")
-        print(f"{data['home_team']} (Home) Win - {data['probabilities']['home_win'] * 100:.2f}%")
-        print(f"{data['away_team']} (Away) Win - {data['probabilities']['away_win'] * 100:.2f}%")
-        print(f"Draw - {data['probabilities']['draw'] * 100:.2f}%\n")
-
     except FileNotFoundError:
         print("No previous prediction found.")
+        return
+    print("\nPrevious Prediction:")
+    print_prediction(data)
